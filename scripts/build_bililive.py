@@ -96,6 +96,8 @@ def build(app, source, stage, work):
     patch_time(source)
     from patch_bililive_login import patch as patch_login
     patch_login(source)
+    from patch_bililive_bark import patch as patch_bark
+    patch_bark(source)
     run(['pnpm','install','--frozen-lockfile','--ignore-scripts'],source)
     run(['pnpm','run','build:base'],source)
     run(['node','fnos-time-test.cjs'],source)
@@ -181,7 +183,7 @@ def build(app, source, stage, work):
     shutil.copy2(source/'LICENSE',stage/'LICENSE')
     # Keep license/copyright data of bundled Debian dependencies.
     shutil.copytree('/usr/share/doc',bundle/'debian-licenses',ignore=shutil.ignore_patterns('*.gz','examples','html'))
-    meta={'repo':app['upstream_repo'],'tag':app['tag'],'commit':commit,'version':app['version'],'node':actual,'binary_sha256':sha(bundle/'node/bin/node'),'dependencies':provenance,'lockfile_sha256':sha(source/'pnpm-lock.yaml'),'production_lock_sha256':sha(backend/'package-lock.json'),'patch':'strict Beijing time: manual/batch/normal/retry; fail-closed anchors'}
+    meta={'repo':app['upstream_repo'],'tag':app['tag'],'commit':commit,'version':app['version'],'node':actual,'binary_sha256':sha(bundle/'node/bin/node'),'dependencies':provenance,'lockfile_sha256':sha(source/'pnpm-lock.yaml'),'production_lock_sha256':sha(backend/'package-lock.json'),'patch':'strict Beijing time: manual/batch/normal/retry; Bark notification; fail-closed anchors'}
     (stage/'app/native/BUILD.json').write_text(json.dumps(meta,indent=2)+'\n')
     runtime=work/'upgrade/native-runtime'; (runtime/'data').mkdir(parents=True);(runtime/'data/sentinel').write_text('keep');(runtime/'bilikey').write_text('existing-key');video=work/'recordings';video.mkdir();(video/'sentinel').write_text('recording')
     for _ in range(2):
