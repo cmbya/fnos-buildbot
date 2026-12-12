@@ -188,8 +188,21 @@ def download(url, dest, provenance):
 def install_cpu_backend(backend):
     env = dict(os.environ, ONNXRUNTIME_NODE_INSTALL_CUDA='skip')
     run(['npm','install','--omit=dev','--no-audit','--no-fund'], backend, env=env)
-    # Keep CPU bindings and shared providers. Discard only optional NVIDIA providers.
+    # The npm package ships multiple platforms. Stage only Linux x64 for this FPK.
     for ort in backend.glob('node_modules/**/onnxruntime-node/bin'):
+        targets = list(ort.glob('napi-v*/linux/x64/onnxruntime_binding.node'))
+        if not any(binding.is_file() for binding in targets):
+            raise RuntimeError(f'Missing Linux x64 ONNX binding in {ort}')
+        for napi in ort.glob('napi-v*'):
+            for platform in napi.iterdir():
+                if not platform.is_dir():
+                    continue
+                if platform.name != 'linux':
+                    shutil.rmtree(platform)
+                    continue
+                for arch in platform.iterdir():
+                    if arch.is_dir() and arch.name != 'x64':
+                        shutil.rmtree(arch)
         for provider in ('cuda', 'tensorrt'):
             for path in ort.rglob(f'libonnxruntime_providers_{provider}.so*'):
                 print('Removing optional GPU provider', path, flush=True)
