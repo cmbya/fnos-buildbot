@@ -209,6 +209,96 @@ def install_cpu_backend(backend):
                 path.unlink()
 
 
+def bundle_yamnet(source, bundle, provenance):
+    docker = (source / 'docker/Dockerfile').read_text(encoding='utf-8')
+    upstream = source / 'packages/shared/src/musicDetector/yamnet'
+    urls = set(re.findall(
+        r'--output\s+yamnet\.onnx\s+(https://huggingface\.co/[\w.-]+/[\w.-]+/resolve/[0-9a-f]{7,64}/yamnet\.onnx)(?=\s|$)',
+        docker))
+    hashes = set(re.findall(r'([0-9a-f]{64})\s+yamnet\.onnx\b', docker))
+    expected = re.findall(r"""MODEL_SHA256\s*=\s*['"]([0-9a-f]{64})['"]""",
+                          (upstream / 'model.ts').read_text(encoding='utf-8'))
+    if len(urls) != 1 or len(expected) != 1 or hashes != set(expected):
+        raise RuntimeError('Missing or conflicting YAMNet pins in Dockerfile and model.ts')
+    url = urls.pop()
+    models = bundle / 'models'
+    models.mkdir()
+    target = models / 'yamnet.onnx'
+    shutil.copy2(upstream / 'MODEL-LICENSE', models / 'LICENSE')
+
+    def save(response):
+        with target.open('wb') as output:
+            shutil.copyfileobj(response, output)
+        if sha(target) != expected[0]:
+            target.unlink()
+            raise ConnectionError('YAMNet SHA256 mismatch: ' + url)
+
+    print('DOWNLOAD', url, flush=True)
+    fetch(urllib.request.Request(url), save)
+    provenance.append({'url': url, 'sha256': expected[0], 'size': target.stat().st_size})
+    return expected[0]
+
+
+def test_backend(bundle, dependencies):
+    # Isolate each probe so one broken native binding cannot hide other failures.
+    script = """
+const name = process.argv[1];
+(async () => {
+    const mod = await import(name);
+    if (name === 'better-sqlite3') {
+        const db = new mod.default(':memory:');
+        db.exec('CREATE TABLE abi_test(x)');
+        db.close();
+    } else if (name === '@napi-rs/canvas') {
+        (mod.default || mod).createCanvas(10, 10);
+    }
+})().catch(err => { console.error(err); process.exitCode = 1; });
+"""
+    failed = []
+    for name in dependencies:
+        try:
+            subprocess.run([str((bundle / 'node/bin/node').resolve()), '-e', script, name],
+                           cwd=bundle / 'backend', timeout=60, check=True,
+                           env=dict(os.environ, LD_LIBRARY_PATH=str(bundle / 'lib')))
+            print('MODULE PASS', name, flush=True)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+            print('MODULE FAIL', name, error, flush=True)
+            failed.append(name)
+    if failed:
+        raise RuntimeError('Failed production modules: ' + ', '.join(failed))
+
+
+def test_installed_yamnet(runtime, digest):
+    config = json.loads((runtime / 'config.json').read_text())
+    model = Path(config['yamnetModelPath'])
+    if model != runtime / 'models/yamnet.onnx' or sha(model) != digest:
+        raise RuntimeError('Installed YAMNet path or digest mismatch')
+    script = """
+const ort = require('onnxruntime-node');
+async function check() {
+    const session = await ort.InferenceSession.create(process.argv[1], {
+        executionProviders: ['cpu'], intraOpNumThreads: 2, interOpNumThreads: 1
+    });
+    try {
+        // One receptive window of 16 kHz mono PCM, matching upstream analyze.ts.
+        const x = new ort.Tensor('float32', new Float32Array(15600), [15600]);
+        const out = await session.run({[session.inputNames[0]]: x});
+        const scores = Object.values(out).filter(t => t.dims.length === 2 && t.dims[1] === 521);
+        if (scores.length !== 1 || ![1, 2].includes(scores[0].dims[0]) ||
+            scores[0].type !== 'float32' || !scores[0].data.every(Number.isFinite))
+            throw new Error('Unexpected YAMNet scores');
+        console.log('YAMNet CPU inference PASS', scores[0].dims);
+    } finally {
+        await session.release();
+    }
+}
+check().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+    subprocess.run([str(runtime / 'node/bin/node'), '-e', script, str(model)],
+                   cwd=runtime / 'backend', env=dict(os.environ, LD_LIBRARY_PATH=str(runtime / 'lib')),
+                   timeout=90, check=True)
+
+
 def test_onnx_cpu(bundle, backend, lib):
     script = """
 const ort = require('onnxruntime-node');
@@ -275,6 +365,7 @@ def build(app, source, stage, work):
     (bundle/'node/bin').mkdir(parents=True)
     shutil.copy2('/usr/local/bin/node',bundle/'node/bin/node')
     tools=bundle/'bin';tools.mkdir(); provenance=[]
+    model_digest = bundle_yamnet(source, bundle, provenance)
     def get(key):
         repo, tag, name = pins[key]
         dest=work/name; download(f'https://github.com/{repo}/releases/download/{tag}/{name}',dest,provenance);return dest
@@ -329,7 +420,7 @@ def build(app, source, stage, work):
         if result.returncode != 0: raise RuntimeError('Media tool execution failed: '+exe)
     test_onnx_cpu(bundle, backend, lib)
     (bundle/'ELF.json').write_text(json.dumps(elf_report,indent=2))
-    run(['node','-e',"const D=require('better-sqlite3');const d=new D(':memory:');d.exec('CREATE TABLE abi_test(x)');d.close();require('@napi-rs/canvas').createCanvas(10,10);require('shazamio-core');require('music-segment-detector');console.log('NATIVE ABI PASS sqlite/canvas/shazamio/music-segment-detector')"],backend,env=dict(os.environ,LD_LIBRARY_PATH=str(lib)))
+    test_backend(bundle, package['dependencies'])
     shutil.copy2(source/'LICENSE',stage/'LICENSE')
     # Keep license/copyright data of bundled Debian dependencies.
     shutil.copytree('/usr/share/doc',bundle/'debian-licenses',ignore=shutil.ignore_patterns('*.gz','examples','html'))
@@ -339,6 +430,7 @@ def build(app, source, stage, work):
     for _ in range(2):
         run(['python3',str(stage/'app/native/bootstrap.py'),'--runtime',str(runtime),'--video',str(video),'--appdest',str(stage/'app')],work)
     assert (runtime/'data/sentinel').read_text()=='keep' and (runtime/'bilikey').read_text()=='existing-key' and (video/'sentinel').read_text()=='recording'
+    test_installed_yamnet(runtime.resolve(), model_digest)
     env=dict(os.environ,PATH=str(runtime/'node/bin')+':'+str(tools)+':'+os.environ['PATH'],LD_LIBRARY_PATH=str(runtime/'lib'),BILILIVE_TOOLS_PASSKEY='ci-isolated-test',DOTNET_SYSTEM_GLOBALIZATION_INVARIANT='1',FRONTEND_PORT='3000',BACKEND_PORT='18010',WEB_ROOT=str(runtime/'webui'),TZ='Asia/Shanghai')
     procs=[]
     with (work/'smoke.log').open('w+') as log:
