@@ -1,5 +1,6 @@
 """Fixed upstream source build, relocatable runtime, strict CI gates."""
 import hashlib
+from http.client import IncompleteRead
 import json
 import os
 from pathlib import Path
@@ -68,26 +69,70 @@ for (const [range,date,want] of [
     shutil.copy2(ROOT / 'bililive-time.cjs', source / 'fnos-time.cjs')
 
 
+def mesio_asset(source):
+    path = source / 'scripts/install-bin.js'
+    script = path.read_text(encoding='utf-8')
+
+    def field(pattern, data, label):
+        matches = re.findall(pattern, data, re.M | re.S)
+        if len(matches) != 1:
+            raise RuntimeError(f'{path}: expected one Mesio {label}, found {len(matches)}')
+        return matches[0]
+
+    body = field(r'^\s*async\s+function\s+downloadMesio\s*\(\s*\)\s*\{(.*?)^\}', script, 'function')
+    tag = field(r"""^\s*(?:const|let)\s+version\s*=\s*['"](mesio-v\d+\.\d+\.\d+(?:-[\w.-]+)?)['"]""", body, 'tag')
+    assets = field(r'\bmesioAssets\s*=\s*\{([^{}]*)\}', body, 'asset map')
+    name = field(r"""['"]linux-x64['"]\s*:\s*['"](mesio-[a-zA-Z0-9_.-]+)['"]""", assets, 'linux-x64 filename')
+    print('Mesio dependency:', tag, name, flush=True)
+    return tag, name
+
+
+def fetch(request, consume):
+    for attempt in range(4):
+        try:
+            with urllib.request.urlopen(request, timeout=300) as response:
+                return consume(response)
+        except urllib.error.HTTPError as exc:
+            if exc.code not in (408, 429, 500, 502, 503, 504) or attempt == 3:
+                raise RuntimeError(f'HTTP {exc.code}: {request.full_url}') from exc
+        except (urllib.error.URLError, TimeoutError, ConnectionError, IncompleteRead):
+            if attempt == 3:
+                raise
+        print(f'Retry {attempt + 1}/3: {request.full_url}', flush=True)
+        time.sleep(2 ** attempt)
+
+
 def download(url, dest, provenance):
     print('DOWNLOAD', url, flush=True)
-    with urllib.request.urlopen(url, timeout=300) as r, dest.open('wb') as f:
-        shutil.copyfileobj(r, f)
+    match = re.fullmatch(r'https://github.com/([^/]+/[^/]+)/releases/download/([^/]+)/([^/]+)', url)
+    if not match:
+        raise ValueError('Unexpected release URL: ' + url)
+    repo, tag, name = match.groups()
+    request = urllib.request.Request(
+        f'https://api.github.com/repos/{repo}/releases/tags/{tag}',
+        headers={'Authorization': 'Bearer ' + os.environ['GH_TOKEN'], 'User-Agent': 'fnos-buildbot'})
+    assets = fetch(request, json.load)['assets']
+    asset = next((a for a in assets if a['name'] == name), None)
+    if not asset:
+        raise RuntimeError('Missing release asset: ' + url)
+
+    def save(response):
+        with dest.open('wb') as output:
+            shutil.copyfileobj(response, output)
+        if dest.stat().st_size < asset['size']:
+            raise ConnectionError('Incomplete download: ' + url)
+
+    fetch(urllib.request.Request(url), save)
     digest = sha(dest)
-    # GitHub release asset digest when available is mandatory.
-    m = re.match(r'https://github.com/([^/]+/[^/]+)/releases/download/([^/]+)/(.+)', url)
-    if m:
-        req=urllib.request.Request(f'https://api.github.com/repos/{m[1]}/releases/tags/{m[2]}',headers={'Authorization':'Bearer '+os.environ['GH_TOKEN'],'User-Agent':'fnos-buildbot'})
-        with urllib.request.urlopen(req) as r:
-            assets=json.load(r)['assets']
-        asset=next(a for a in assets if a['name']==m[3])
-        if asset['size'] != dest.stat().st_size or (asset.get('digest') and asset['digest'] != 'sha256:'+digest):
-            raise RuntimeError('Asset integrity mismatch: '+url)
-    provenance.append({'url':url,'sha256':digest,'size':dest.stat().st_size})
+    if asset['size'] != dest.stat().st_size or (asset.get('digest') and asset['digest'] != 'sha256:' + digest):
+        raise RuntimeError('Asset integrity mismatch: ' + url)
+    provenance.append({'url': url, 'sha256': digest, 'size': dest.stat().st_size})
 
 
 def build(app, source, stage, work):
     commit=subprocess.check_output(['git','-c','safe.directory='+str(source),'rev-parse','HEAD'],cwd=source,text=True).strip()
     assert commit == app['source_sha']
+    mesio_tag, mesio_name = mesio_asset(source)
     node_version=(source/'.node-version').read_text().strip()
     actual=subprocess.check_output(['node','--version'],text=True).strip()
     assert actual == node_version, (actual,node_version)
@@ -138,7 +183,7 @@ def build(app, source, stage, work):
     for p in (bundle/'resources').rglob('*'):
         if p.is_file() and p.name in ('ffmpeg','ffprobe'): shutil.copy2(p,tools/p.name)
     shutil.rmtree(bundle/'resources')
-    shutil.copy2(get('hua0512/rust-srec','mesio-v0.5.0','mesio-x86_64-unknown-linux-musl'),tools/'mesio')
+    shutil.copy2(get('hua0512/rust-srec',mesio_tag, mesio_name),tools/'mesio')
     unzip(get('renmu123/BililiveRecorder','v3.4.0','BililiveRecorder-CLI-linux-x64.zip'),tools)
     unzip(get('renmu123/DanmakuFactory','v2.1.2','DanmakuFactory-linux-x86_64-CLI.zip'),tools)
     deb=get('bbc/audiowaveform','1.10.2','audiowaveform_1.10.2-1-12_amd64.deb')
