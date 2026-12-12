@@ -185,6 +185,40 @@ def download(url, dest, provenance):
     provenance.append({'url': url, 'sha256': digest, 'size': dest.stat().st_size})
 
 
+def install_cpu_backend(backend):
+    env = dict(os.environ, ONNXRUNTIME_NODE_INSTALL_CUDA='skip')
+    run(['npm','install','--omit=dev','--no-audit','--no-fund'], backend, env=env)
+    # Keep CPU bindings and shared providers. Discard only optional NVIDIA providers.
+    for ort in backend.glob('node_modules/**/onnxruntime-node/bin'):
+        for provider in ('cuda', 'tensorrt'):
+            for path in ort.rglob(f'libonnxruntime_providers_{provider}.so*'):
+                print('Removing optional GPU provider', path, flush=True)
+                path.unlink()
+
+
+def test_onnx_cpu(bundle, backend, lib):
+    script = """
+const ort = require('onnxruntime-node');
+// ONNX IR 8, opset 13: Identity(x: float[1]) -> y: float[1].
+const model = Buffer.from('08083a390a100a017812017922084964656e7469747912036370755a0f0a0178120a0a08080112040a020801620f0a0179120a0a08080112040a0208014202100d', 'hex');
+async function check() {
+    const session = await ort.InferenceSession.create(model, {executionProviders: ['cpu']});
+    try {
+        const x = new ort.Tensor('float32', Float32Array.of(42), [1]);
+        const {y} = await session.run({x});
+        if (y.data[0] !== 42) throw new Error('ONNX CPU result mismatch');
+        console.log('ONNX CPU inference PASS');
+    } finally {
+        await session.release();
+    }
+}
+check().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+    subprocess.run([str((bundle / 'node/bin/node').resolve()), '-e', script],
+                   cwd=backend, env=dict(os.environ, LD_LIBRARY_PATH=str(lib)),
+                   timeout=60, check=True)
+
+
 def build(app, source, stage, work):
     commit=subprocess.check_output(['git','-c','safe.directory='+str(source),'rev-parse','HEAD'],cwd=source,text=True).strip()
     assert commit == app['source_sha']
@@ -217,7 +251,7 @@ def build(app, source, stage, work):
         package['dependencies'][name]=match[1].strip("'\"")
     package.pop('optionalDependencies',None)
     (backend/'package.json').write_text(json.dumps(package,indent=2))
-    run(['npm','install','--omit=dev','--no-audit','--no-fund'],backend)
+    install_cpu_backend(backend)
     # better-sqlite3 distributes prebuilds for every OS/CPU in one npm package.
     # Retain precisely the Linux x64 target, not unused ARM/musl artifacts.
     for p in (backend/'node_modules/better-sqlite3/prebuilds').glob('*'):
@@ -280,6 +314,7 @@ def build(app, source, stage, work):
         result=subprocess.run([str(p),*args],env=dict(os.environ,LD_LIBRARY_PATH=str(lib),DOTNET_SYSTEM_GLOBALIZATION_INVARIANT='1'),text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=30)
         print('TOOL',exe,result.returncode,result.stdout[:1500],flush=True)
         if result.returncode != 0: raise RuntimeError('Media tool execution failed: '+exe)
+    test_onnx_cpu(bundle, backend, lib)
     (bundle/'ELF.json').write_text(json.dumps(elf_report,indent=2))
     run(['node','-e',"const D=require('better-sqlite3');const d=new D(':memory:');d.exec('CREATE TABLE abi_test(x)');d.close();require('@napi-rs/canvas').createCanvas(10,10);require('shazamio-core');require('music-segment-detector');console.log('NATIVE ABI PASS sqlite/canvas/shazamio/music-segment-detector')"],backend,env=dict(os.environ,LD_LIBRARY_PATH=str(lib)))
     shutil.copy2(source/'LICENSE',stage/'LICENSE')
