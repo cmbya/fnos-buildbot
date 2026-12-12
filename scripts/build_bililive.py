@@ -87,6 +87,62 @@ def mesio_asset(source):
     return tag, name
 
 
+FONT_NAMES = ('NotoSansSC-Regular.ttf', 'NotoEmoji-Regular.ttf')
+
+
+def release_assets(source):
+    """Read Linux x64 pins from the checked-out release without executing JS or shell."""
+    script = (source / 'scripts/install-bin.js').read_text(encoding='utf-8')
+    docker = (source / 'docker/Dockerfile').read_text(encoding='utf-8')
+    docker = '\n'.join(line for line in docker.splitlines() if not line.lstrip().startswith('#'))
+    base = 'renmu123/biliLive-tools'
+    pins = {'mesio': ('hua0512/rust-srec', *mesio_asset(source))}
+
+    def one(pattern, data, label):
+        values = re.findall(pattern, data, re.M | re.S)
+        if len(values) != 1:
+            raise RuntimeError(f'Expected one upstream {label}, found {len(values)}')
+        return values[0]
+
+    def body(tool):
+        return one(r'^async\s+function\s+download' + tool + r'\s*\(\s*\)\s*\{(.*?)^\}', script, tool)
+
+    def prefix(repo):
+        return re.escape(f'https://github.com/{repo}/releases/download/')
+
+    for tool, repo, arch in (
+        ('BaseBinary', base, 'x64'),
+        ('BililiveRecorder', 'renmu123/BililiveRecorder', 'x64'),
+        ('DanmakuFactory', 'renmu123/DanmakuFactory', 'x86_64'),
+    ):
+        code = body(tool)
+        tag = one(prefix(repo) + r'([\w.-]+)/\$\{filename\}', code, tool + ' tag')
+        template = one(r'^\s*const\s+filename\s*=\s*`([^`]+\.zip)`', code, tool + ' archive')
+        name = template.replace('${process.platform}', 'linux').replace('${platform}', 'linux')
+        name = name.replace('${process.arch}', arch).replace('${arch}', arch)
+        if not re.fullmatch(r'[\w.-]*linux-' + arch + r'[\w.-]*\.zip', name):
+            raise RuntimeError(f'Unexpected {tool} Linux archive: {name}')
+        pins[tool] = repo, tag, name
+
+    audio = body('AudioWaveform')
+    version = one(r"""^\s*const\s+version\s*=\s*['"]([\w.-]+)['"]""", audio, 'audiowaveform version')
+    template = one(r'const\s+filename\s*=\s*`(audiowaveform_[^`]+)`', audio, 'Debian filename')
+    name = template.replace('${version}', version).replace('${arch}', 'amd64')
+    if not re.fullmatch(r'audiowaveform_[\w.-]+_amd64', name) or '${baseUrl}/${filename}.deb' not in audio:
+        raise RuntimeError('Unexpected audiowaveform Debian package format')
+    pins['audio'] = 'bbc/audiowaveform', version, name + '.deb'
+
+    def docker_pin(repo, filename):
+        tag, name = one(prefix(repo) + r'([\w.-]+)/(' + filename + r')(?=[\s;"\x27]|$)', docker, filename)
+        return repo, tag, name
+
+    for exe, repo in [('BaiduPCS-Go', 'qjfoidnh/BaiduPCS-Go'), ('aliyunpan', 'tickstep/aliyunpan')]:
+        pins[exe] = docker_pin(repo, re.escape(exe) + r'-[\w.-]+-linux-amd64\.zip')
+    for font in FONT_NAMES:
+        pins[font] = docker_pin(base, re.escape(font))
+    return pins
+
+
 def fetch(request, consume):
     for attempt in range(4):
         try:
@@ -132,7 +188,7 @@ def download(url, dest, provenance):
 def build(app, source, stage, work):
     commit=subprocess.check_output(['git','-c','safe.directory='+str(source),'rev-parse','HEAD'],cwd=source,text=True).strip()
     assert commit == app['source_sha']
-    mesio_tag, mesio_name = mesio_asset(source)
+    pins = release_assets(source)
     node_version=(source/'.node-version').read_text().strip()
     actual=subprocess.check_output(['node','--version'],text=True).strip()
     assert actual == node_version, (actual,node_version)
@@ -172,28 +228,29 @@ def build(app, source, stage, work):
     (bundle/'node/bin').mkdir(parents=True)
     shutil.copy2('/usr/local/bin/node',bundle/'node/bin/node')
     tools=bundle/'bin';tools.mkdir(); provenance=[]
-    def get(repo,tag,name):
+    def get(key):
+        repo, tag, name = pins[key]
         dest=work/name; download(f'https://github.com/{repo}/releases/download/{tag}/{name}',dest,provenance);return dest
     def unzip(archive,target):
         with zipfile.ZipFile(archive) as z:
             for n in z.namelist():
                 if n.startswith('/') or '..' in Path(n).parts: raise RuntimeError('Unsafe tool archive')
             z.extractall(target)
-    unzip(get('renmu123/biliLive-tools','0.2.1','linux-x64-2.5.0.zip'),bundle/'resources')
+    unzip(get('BaseBinary'),bundle/'resources')
     for p in (bundle/'resources').rglob('*'):
         if p.is_file() and p.name in ('ffmpeg','ffprobe'): shutil.copy2(p,tools/p.name)
     shutil.rmtree(bundle/'resources')
-    shutil.copy2(get('hua0512/rust-srec',mesio_tag, mesio_name),tools/'mesio')
-    unzip(get('renmu123/BililiveRecorder','v3.4.0','BililiveRecorder-CLI-linux-x64.zip'),tools)
-    unzip(get('renmu123/DanmakuFactory','v2.1.2','DanmakuFactory-linux-x86_64-CLI.zip'),tools)
-    deb=get('bbc/audiowaveform','1.10.2','audiowaveform_1.10.2-1-12_amd64.deb')
+    shutil.copy2(get('mesio'),tools/'mesio')
+    unzip(get('BililiveRecorder'),tools)
+    unzip(get('DanmakuFactory'),tools)
+    deb=get('audio')
     run(['dpkg-deb','-x',str(deb),str(work/'audio')],work)
     shutil.copy2(work/'audio/usr/bin/audiowaveform',tools/'audiowaveform')
-    for repo,tag,name,exe in [('qjfoidnh/BaiduPCS-Go','v4.0.1','BaiduPCS-Go-v4.0.1-linux-amd64.zip','BaiduPCS-Go'),('tickstep/aliyunpan','v0.3.7','aliyunpan-v0.3.7-linux-amd64.zip','aliyunpan')]:
-        extract=work/exe;unzip(get(repo,tag,name),extract);shutil.copy2(next(extract.rglob(exe)),tools/exe)
+    for exe in ('BaiduPCS-Go', 'aliyunpan'):
+        extract=work/exe;unzip(get(exe),extract);shutil.copy2(next(extract.rglob(exe)),tools/exe)
     fonts=bundle/'fonts';fonts.mkdir()
-    for name in ['NotoSansSC-Regular.ttf','NotoEmoji-Regular.ttf']:
-        shutil.copy2(get('renmu123/biliLive-tools','0.2.1',name),fonts/name)
+    for name in FONT_NAMES:
+        shutil.copy2(get(name),fonts/name)
     # Collect transitive ELF dependencies privately, never overwrite global /app or /usr.
     lib=bundle/'lib';lib.mkdir()
     checked=set(); queue=[p for p in bundle.rglob('*') if p.is_file() and p.open('rb').read(4)==b'\x7fELF']
