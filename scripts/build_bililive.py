@@ -37,7 +37,16 @@ def patch_time(source):
     (manager.parent / 'fnos-time.ts').write_text(helper)
     text = manager.read_text()
     manager.write_text('import { fnosAllowed } from "./fnos-time.js";\n' + text)
-    replace(manager, 'if (!ignoreDataLimit && isBetweenTimeRange(recorder.handleTime)) return;', 'if (!ignoreDataLimit && !fnosAllowed(recorder.handleTime)) return;')
+    # Upstream 4.4.0 corrected the inverted manual-start condition. Support
+    # both known layouts, while keeping our strict Beijing time helper.
+    anchors = (
+        'if (!ignoreDataLimit && isBetweenTimeRange(recorder.handleTime)) return;',
+        'if (!ignoreDataLimit && !isBetweenTimeRange(recorder.handleTime)) return;',
+    )
+    counts = [text.count(anchor) for anchor in anchors]
+    if sum(counts) != 1:
+        raise RuntimeError(f'Patch anchor changed: {manager}: manual recording time condition {counts}')
+    replace(manager, anchors[counts.index(1)], 'if (!ignoreDataLimit && !fnosAllowed(recorder.handleTime)) return;')
     replace(manager, 'const { ignoreDataLimit = true } = iOpts;', 'const { ignoreDataLimit = false } = iOpts;')
     replace(manager, '.filter((r) => r.providerId === "Bilibili"))', '.filter((r) => r.providerId === "Bilibili")\n        .filter((r) => fnosAllowed(r.handleTime)))')
     replace(manager, '.filter((r) => isBetweenTimeRange(r.handleTime))', '.filter((r) => fnosAllowed(r.handleTime))')
