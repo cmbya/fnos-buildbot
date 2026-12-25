@@ -43,6 +43,10 @@ def gh_get(url: str, token: str | None) -> dict | list:
         return json.load(r)
 
 
+class NoStableRelease(RuntimeError):
+    """Release listing succeeded, but no formal release was present."""
+
+
 def latest_release(repo: str, tag_prefix: str, token: str | None) -> tuple[str, str]:
     """返回 (tag, version)。只接受正式 Release，跳过 draft / prerelease。"""
     data = gh_get(f"{GH_API}/repos/{repo}/releases?per_page=30", token)
@@ -54,7 +58,30 @@ def latest_release(repo: str, tag_prefix: str, token: str | None) -> tuple[str, 
         if not version:
             continue
         return tag, version
-    raise RuntimeError(f"{repo} 没有找到正式 Release")
+    raise NoStableRelease(f"{repo} 没有找到正式 Release")
+
+
+def resolve_source_release(app: dict, token: str | None) -> tuple[str, str, str, bool]:
+    """Prefer live formal releases; only recover a previously observed exact commit."""
+    repo = app['upstream_repo']
+    try:
+        tag, version = latest_release(repo, app.get('tag_prefix', ''), token)
+    except NoStableRelease:
+        recovery = app.get('source_release_recovery')
+        if not recovery:
+            raise
+        tag, version, pinned = recovery['tag'], recovery['version'], recovery['sha']
+        if (not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', version)
+                or tag != app.get('tag_prefix', '') + version
+                or not re.fullmatch(r'[0-9a-f]{40}', pinned)):
+            raise RuntimeError('Invalid historical release recovery pin')
+        commit = gh_get(f"{GH_API}/repos/{repo}/commits/{pinned}", token)
+        if commit['sha'] != pinned:
+            raise RuntimeError('Historical release commit SHA mismatch')
+        log(f"[恢复] {app['id']}：上游 Release 列表为空，使用之前核实的正式 Release {tag} / {pinned}")
+        return tag, version, pinned, True
+    commit = gh_get(f"{GH_API}/repos/{repo}/commits/{tag}", token)
+    return tag, version, commit['sha'], False
 
 
 def published_versions(appname: str, target_repo: str, token: str | None) -> set[str]:
@@ -98,6 +125,7 @@ def main() -> int:
             continue
         try:
             source_sha = None
+            recovered_release = False
             frontend_tag = None
             if app.get("strategy") == "npm_package":
                 with urllib.request.urlopen(f"https://registry.npmjs.org/{app['npm_package']}/latest", timeout=60) as response:
@@ -108,7 +136,7 @@ def main() -> int:
                 tag = version
             elif app.get("strategy") == "github_source":
                 if app.get('source_release_only'):
-                    tag, version = latest_release(app['upstream_repo'], app.get('tag_prefix', ''), token)
+                    tag, version, source_sha, recovered_release = resolve_source_release(app, token)
                 else:
                     tags = gh_get(f"{GH_API}/repos/{app['upstream_repo']}/tags?per_page=100", token)
                     candidates = [t for t in tags if re.fullmatch(app["source_tag_regex"], t["name"])]
@@ -116,8 +144,8 @@ def main() -> int:
                         raise RuntimeError("没有匹配的上游源码 tag")
                     tag = candidates[0]["name"]
                     version = tag.removeprefix(app.get("tag_prefix", ""))
-                commit = gh_get(f"{GH_API}/repos/{app['upstream_repo']}/commits/{tag}", token)
-                source_sha = commit["sha"]
+                    commit = gh_get(f"{GH_API}/repos/{app['upstream_repo']}/commits/{tag}", token)
+                    source_sha = commit["sha"]
             else:
                 tag, version = latest_release(app["upstream_repo"], app.get("tag_prefix", ""), token)
             if app.get("strategy") == "substore_release":

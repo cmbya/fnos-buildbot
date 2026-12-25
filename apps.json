@@ -71,6 +71,12 @@
       "strategy": "github_source",
       "source_release_only": true,
       "upstream_repo": "renmu123/biliLive-tools",
+      "source_release_recovery": {
+        "tag": "4.4.0",
+        "version": "4.4.0",
+        "sha": "bc6d2c77abb8e5ce9a33c66cbb4c01e9e767841c",
+        "evidence": "https://github.com/cmbya/fnos-buildbot/actions/runs/51725715786"
+      },
       "tag_prefix": "",
       "template": "apps/bililivetools",
       "binary_dest": "app/native/bundle/node/bin/node",

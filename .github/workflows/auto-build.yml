@@ -5,6 +5,12 @@ name: Auto build fnOS FPK
 #   14:05 UTC = 北京时间 22:05
 # 只有检测到上游有新版本时才构建，构建产物推送到 cmbya/FnDepot 的日期 Release。
 on:
+  push:
+    branches: [main]
+    paths:
+      - 'scripts/build_bililive.py'
+      - 'scripts/test_bililive_dependencies.py'
+      - 'scripts/test_bililive_release_recovery.py'
   schedule:
     - cron: '5 2,14 * * *'
   workflow_dispatch:
@@ -53,7 +59,12 @@ jobs:
         run: |
           set -euo pipefail
           args=()
-          if [[ -n "${{ inputs.app }}" ]]; then args+=(--app "${{ inputs.app }}"); fi
+          if [[ "${{ github.event_name }}" == "push" ]]; then
+            python3 scripts/test_bililive_release_recovery.py
+            args+=(--app bililivetools)
+          elif [[ -n "${{ inputs.app }}" ]]; then
+            args+=(--app "${{ inputs.app }}")
+          fi
           if [[ "${{ inputs.force }}" == "true" ]]; then args+=(--force); fi
           python3 scripts/check_upstream.py "${args[@]}"
 

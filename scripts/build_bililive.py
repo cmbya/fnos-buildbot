@@ -598,6 +598,8 @@ def build(app, source, stage, work):
     # Keep license/copyright data of bundled Debian dependencies.
     shutil.copytree('/usr/share/doc',bundle/'debian-licenses',ignore=shutil.ignore_patterns('*.gz','examples','html'))
     meta={'repo':app['upstream_repo'],'tag':app['tag'],'commit':commit,'version':app['version'],'node':actual,'binary_sha256':sha(bundle/'node/bin/node'),'dependencies':provenance,'lockfile_sha256':sha(source/'pnpm-lock.yaml'),'production_lock_sha256':sha(backend/'package-lock.json'),'patch':'strict Beijing time: manual/batch/normal/retry; Bark notification; fail-closed anchors'}
+    if app.get('recovered_source_release'):
+        meta['source_release_recovery'] = app['source_release_recovery']
     (stage/'app/native/BUILD.json').write_text(json.dumps(meta,indent=2)+'\n')
     runtime=work/'upgrade/native-runtime'; (runtime/'data').mkdir(parents=True);(runtime/'data/sentinel').write_text('keep');(runtime/'bilikey').write_text('existing-key');video=work/'recordings';video.mkdir();(video/'sentinel').write_text('recording')
     for _ in range(2):
