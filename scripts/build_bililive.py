@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import tarfile
 import time
 import urllib.request
 import urllib.error
@@ -152,12 +153,18 @@ def release_assets(source):
     return pins
 
 
+class ReleaseUnavailable(RuntimeError):
+    """An upstream release or its requested asset is missing (not a bad checksum)."""
+
+
 def fetch(request, consume):
     for attempt in range(4):
         try:
             with urllib.request.urlopen(request, timeout=300) as response:
                 return consume(response)
         except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                raise ReleaseUnavailable(f'HTTP 404: {request.full_url}') from exc
             if exc.code not in (408, 429, 500, 502, 503, 504) or attempt == 3:
                 raise RuntimeError(f'HTTP {exc.code}: {request.full_url}') from exc
         except (urllib.error.URLError, TimeoutError, ConnectionError, IncompleteRead):
@@ -179,7 +186,7 @@ def download(url, dest, provenance):
     assets = fetch(request, json.load)['assets']
     asset = next((a for a in assets if a['name'] == name), None)
     if not asset:
-        raise RuntimeError('Missing release asset: ' + url)
+        raise ReleaseUnavailable('Missing release asset: ' + url)
 
     def save(response):
         with dest.open('wb') as output:
@@ -192,6 +199,149 @@ def download(url, dest, provenance):
     if asset['size'] != dest.stat().st_size or (asset.get('digest') and asset['digest'] != 'sha256:' + digest):
         raise RuntimeError('Asset integrity mismatch: ' + url)
     provenance.append({'url': url, 'sha256': digest, 'size': dest.stat().st_size})
+
+
+# Exact recovery pins, NOT versions selected for new upstream builds.
+# Historical CI: actions/runs/49012536711/job/150755073064.
+# Only files actually staged by the 4.3.0 builder are recovered. The original
+# archive checksums are compared to BUILD.json, not to the extracted binaries.
+RECOVERY_FPK = {
+    'url': 'https://github.com/cmbya/FnDepot/releases/download/2026.12.13/biliLive-tools_4.3.0_fnOS_x86.fpk',
+    'sha256': '79f6bf13a55573dbf66fc0fa026d609eab8314cd25a758f710f92c98e5233c4d',
+    'size': 314368168,
+    'commit': 'bc7001c6d458be1fb961a00b3e13c626ab952d80',
+    'version': '4.3.0',
+}
+
+RECOVERY_ASSETS = {
+    'BaseBinary': (
+        'https://github.com/renmu123/biliLive-tools/releases/download/0.2.1/linux-x64-2.5.0.zip',
+        '0d37fb90170acc88ee75b6c73055d52abba93ba87ff375f194d8aa81840ac6aa', 98061378,
+        ('bin/ffmpeg', 'bin/ffprobe'),
+    ),
+    'DanmakuFactory': (
+        'https://github.com/renmu123/DanmakuFactory/releases/download/v2.1.2/DanmakuFactory-linux-x86_64-CLI.zip',
+        '6360efbbc3be86861ae5ad9b8b50580bc237b061f27fa95125b4620893221901', 300627,
+        ('bin/DanmakuFactory',),
+    ),
+    'NotoSansSC-Regular.ttf': (
+        'https://github.com/renmu123/biliLive-tools/releases/download/0.2.1/NotoSansSC-Regular.ttf',
+        '5cf8b2a0576d5680284ab03a7a8219499d59bbe981a79bb3dc0031f251c39736', 10560616,
+        ('fonts/NotoSansSC-Regular.ttf',),
+    ),
+    'NotoEmoji-Regular.ttf': (
+        'https://github.com/renmu123/biliLive-tools/releases/download/0.2.1/NotoEmoji-Regular.ttf',
+        'cd07743a4c93d8da929afdd28c1d368f11da478a1093146a13610081c2a58440', 880860,
+        ('fonts/NotoEmoji-Regular.ttf',),
+    ),
+}
+
+
+def recover_release_assets(missing, work, provenance):
+    """Recover exact assets only, from one SHA256-pinned, previously built FPK."""
+    pin = RECOVERY_FPK
+    package = work / 'recovery.fpk'
+    originals = {}
+    targets = {}
+    resolved = {}
+    for key, url in missing.items():
+        expected_url, digest, size, members = RECOVERY_ASSETS[key]
+        if url != expected_url:
+            raise RuntimeError('Unapproved recovery URL: ' + url)
+        originals[key] = {'url': url, 'sha256': digest, 'size': size}
+        directory = work / key / 'recovered'
+        directory.mkdir()
+        for member in members:
+            targets['native/bundle/' + member] = (key, directory / Path(member).name)
+        resolved[key] = directory if len(members) > 1 else directory / Path(members[0]).name
+    print('RECOVERY: upstream assets unavailable; using SHA256-pinned prior FPK',
+          ', '.join(missing), flush=True)
+    fpk_record = []
+    download(pin['url'], package, fpk_record)
+    if package.stat().st_size != pin['size'] or sha(package) != pin['sha256']:
+        raise RuntimeError('Recovery FPK does not match the historical SHA256/size')
+    meta = None
+    payload_seen = False
+    recovered = set()
+    # Stream both gzip layers; never extract the old FPK or accept symlinks.
+    with tarfile.open(package, 'r|gz') as outer:
+        for member in outer:
+            if member.name.removeprefix('./') != 'app.tgz':
+                continue
+            if payload_seen or not member.isfile():
+                raise RuntimeError('Recovery FPK has invalid/duplicate app.tgz')
+            payload_seen = True
+            with outer.extractfile(member) as stream, tarfile.open(fileobj=stream, mode='r|gz') as inner:
+                for entry in inner:
+                    name = entry.name.removeprefix('./')
+                    if name == 'native/BUILD.json':
+                        if meta is not None or not entry.isfile() or not 0 < entry.size <= 1048576:
+                            raise RuntimeError('Invalid recovery BUILD.json')
+                        with inner.extractfile(entry) as data:
+                            meta = json.load(data)
+                    elif name in targets:
+                        if name in recovered or not entry.isfile() or not 0 < entry.size <= 256 * 1024 * 1024:
+                            raise RuntimeError('Invalid/duplicate recovery member: ' + name)
+                        _, target = targets[name]
+                        with inner.extractfile(entry) as data, target.open('wb') as output:
+                            shutil.copyfileobj(data, output)
+                        recovered.add(name)
+    if (not isinstance(meta, dict) or meta.get('repo') != 'renmu123/biliLive-tools'
+            or meta.get('tag') != pin['version'] or meta.get('version') != pin['version']
+            or meta.get('commit') != pin['commit'] or recovered != set(targets)):
+        raise RuntimeError('Recovery FPK metadata or member inventory mismatch')
+    for original in originals.values():
+        if [item for item in meta.get('dependencies', []) if item.get('url') == original['url']] != [original]:
+            raise RuntimeError('Recovery FPK provenance mismatch: ' + original['url'])
+    records = {key: [] for key in missing}
+    for name, (key, target) in targets.items():
+        with target.open('rb') as data:
+            header = data.read(20)
+        if name.startswith('native/bundle/bin/'):
+            if header[:6] != b'\x7fELF\x02\x01' or header[18:20] != b'\x3e\x00':
+                raise RuntimeError('Recovered tool is not little-endian x86_64 ELF: ' + name)
+            target.chmod(0o755)
+        else:
+            original = originals[key]
+            if target.stat().st_size != original['size'] or sha(target) != original['sha256']:
+                raise RuntimeError('Recovered font does not match its original asset digest: ' + name)
+        records[key].append({'member': 'app.tgz:' + name, 'sha256': sha(target), 'size': target.stat().st_size})
+    for key, original in originals.items():
+        provenance.append({
+            **fpk_record[0],
+            'recovery': 'verified-fpk-members',
+            'requested_url': original['url'],
+            'historical_original_archive': original,
+            'members': records[key],
+        })
+        print('RECOVERY PASS:', key, json.dumps(records[key]), flush=True)
+    return resolved
+
+
+def preload_release_assets(pins, work, provenance):
+    """Fetch and verify every required GitHub binary before expensive compilation."""
+    downloads = work / 'release-assets'
+    downloads.mkdir()
+    resolved = {}
+    missing = {}
+    for key, (repo, tag, name) in pins.items():
+        directory = downloads / key
+        directory.mkdir()
+        url = f'https://github.com/{repo}/releases/download/{tag}/{name}'
+        dest = directory / name
+        try:
+            download(url, dest, provenance)
+        except ReleaseUnavailable:
+            # Never switch versions or mask integrity, authentication or network errors.
+            if key not in RECOVERY_ASSETS or url != RECOVERY_ASSETS[key][0]:
+                raise
+            missing[key] = url
+        else:
+            resolved[key] = dest
+    if missing:
+        resolved.update(recover_release_assets(missing, downloads, provenance))
+    print('DEPENDENCIES PASS: all required GitHub assets resolved and verified', flush=True)
+    return resolved
 
 
 def install_cpu_backend(backend):
@@ -339,6 +489,11 @@ def build(app, source, stage, work):
     actual=subprocess.check_output(['node','--version'],text=True).strip()
     assert actual == node_version, (actual,node_version)
     print('Bundled runtime',actual,'ABI',subprocess.check_output(['node','-p','process.versions.modules'],text=True),flush=True)
+    bundle=stage/'app/native/bundle'; bundle.mkdir(parents=True)
+    provenance=[]
+    run(['python3',str(ROOT/'test_bililive_dependencies.py')],source)
+    assets=preload_release_assets(pins, work, provenance)
+    model_digest = bundle_yamnet(source, bundle, provenance)
     run(['python3',str(ROOT/'test_bililive_login.py'),str(source)],source)
     patch_time(source)
     from patch_bililive_login import patch as patch_login
@@ -352,7 +507,6 @@ def build(app, source, stage, work):
     run(['pnpm','--filter','biliLive-tools','build:webui'],source,env=env)
     run(['pnpm','--filter','bililive-cli','build'],source)
     run(['node','scripts/removeDev.js'],source/'packages/CLI')
-    bundle=stage/'app/native/bundle'; bundle.mkdir(parents=True)
     backend=bundle/'backend'; shutil.copytree(source/'packages/CLI/lib',backend)
     package=json.loads((source/'packages/CLI/package.json').read_text())
     # Resolve runtime deps against the same frozen workspace lock, not fresh semver.
@@ -373,23 +527,29 @@ def build(app, source, stage, work):
     shutil.copytree(source/'packages/app/out/renderer',bundle/'webui')
     (bundle/'node/bin').mkdir(parents=True)
     shutil.copy2('/usr/local/bin/node',bundle/'node/bin/node')
-    tools=bundle/'bin';tools.mkdir(); provenance=[]
-    model_digest = bundle_yamnet(source, bundle, provenance)
+    tools=bundle/'bin';tools.mkdir()
     def get(key):
-        repo, tag, name = pins[key]
-        dest=work/name; download(f'https://github.com/{repo}/releases/download/{tag}/{name}',dest,provenance);return dest
+        return assets[key]
     def unzip(archive,target):
         with zipfile.ZipFile(archive) as z:
             for n in z.namelist():
                 if n.startswith('/') or '..' in Path(n).parts: raise RuntimeError('Unsafe tool archive')
             z.extractall(target)
-    unzip(get('BaseBinary'),bundle/'resources')
+    base_binary = get('BaseBinary')
+    if base_binary.is_dir():
+        shutil.copytree(base_binary,bundle/'resources')
+    else:
+        unzip(base_binary,bundle/'resources')
     for p in (bundle/'resources').rglob('*'):
         if p.is_file() and p.name in ('ffmpeg','ffprobe'): shutil.copy2(p,tools/p.name)
     shutil.rmtree(bundle/'resources')
     shutil.copy2(get('mesio'),tools/'mesio')
     unzip(get('BililiveRecorder'),tools)
-    unzip(get('DanmakuFactory'),tools)
+    danmaku = get('DanmakuFactory')
+    if danmaku.suffix == '.zip':
+        unzip(danmaku,tools)
+    else:
+        shutil.copy2(danmaku,tools/'DanmakuFactory')
     deb=get('audio')
     run(['dpkg-deb','-x',str(deb),str(work/'audio')],work)
     shutil.copy2(work/'audio/usr/bin/audiowaveform',tools/'audiowaveform')
@@ -427,6 +587,10 @@ def build(app, source, stage, work):
         result=subprocess.run([str(p),*args],env=dict(os.environ,LD_LIBRARY_PATH=str(lib),DOTNET_SYSTEM_GLOBALIZATION_INVARIANT='1'),text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=30)
         print('TOOL',exe,result.returncode,result.stdout[:1500],flush=True)
         if result.returncode != 0: raise RuntimeError('Media tool execution failed: '+exe)
+        if exe == 'DanmakuFactory' and danmaku.suffix != '.zip':
+            expected_version = pins['DanmakuFactory'][1].removeprefix('v')
+            if not re.search(r'\bDanmakuFactory\s+' + re.escape(expected_version) + r'\b', result.stdout):
+                raise RuntimeError('Recovered DanmakuFactory reports an unexpected version')
     test_onnx_cpu(bundle, backend, lib)
     (bundle/'ELF.json').write_text(json.dumps(elf_report,indent=2))
     test_backend(bundle, package['dependencies'])
